@@ -436,10 +436,12 @@ static uint32_t dp_keys(uint32_t keys, uint32_t key_down, uint32_t held)
     }
     return keys;
 }
+#include "ai.inc"
 static void dp_poll(uint32_t now)
 {
     (void)now;
     dp_setup_once();
+    ai_poll();
 }
 
 /* ---- Blink timing shared with the LEDs ------------------------------------ */

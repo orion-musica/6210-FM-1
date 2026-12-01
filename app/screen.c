@@ -127,11 +127,13 @@ static void text(unsigned x, unsigned y, const char *s, unsigned scale, uint16_t
 }
 /* Eight tracks stay visible on HOME. SEQ maps the sixteen white keys to one
  * quarter of the 64-step pattern. All drawing and edits run on app_control. */
-enum { OVERVIEW, STEPS, FM_EDIT, FM_ENV, FM_LFO, TONE_EDIT, MIX, BLE, PROJECT, NAME, EFFECTS, SOURCE, ACTIONS, STEP_EDIT, RHYTHM, FM_QUICK, PRESET_BROWSER, ARP_EDIT, STARTUP, DRUM, FILES };
+enum { OVERVIEW, STEPS, FM_EDIT, FM_ENV, FM_LFO, TONE_EDIT, MIX, BLE, PROJECT, NAME, EFFECTS, SOURCE, ACTIONS, STEP_EDIT, RHYTHM, FM_QUICK, PRESET_BROWSER, ARP_EDIT, STARTUP, DRUM, FILES, AI };
 enum { OCT_DOWN, OCT_UP, FX, SCL, ENV, LFO, EDIT, GLO, HOME, SAVE, ARP, SEQ, PLAY, REC };
 #define BUTTON(b) (1U << (b))
 /* Drum Peter DRUM page (drum.inc). */
 struct groove_view;
+static unsigned ai_on;
+static void ai_draw(void);
 #define DP_DX7(t) 0 /* Drum Peter has no synth editors: DX7, 303, PSG and pluck pages are compiled out. */
 static void dp_init(void);
 static void dp_draw(const struct groove_view v[8]);
@@ -1278,7 +1280,7 @@ static __attribute__((noinline, cold, minsize)) void boot_draw(void)
 static void draw_page_body(const struct fm1_ble_status *ble)
 {
     (void)ble; /* Drum Peter has no Bluetooth page */
-    unsigned visible = boot_active ? STARTUP : glo_down && glo_used ? MIX : page;
+    unsigned visible = boot_active ? STARTUP : ai_on ? AI : glo_down && glo_used ? MIX : page;
     if (visible != cache->shown_page) {
         cache->shown_page = visible;
         paint_fill(0, 0, 240, 240, BACK);
@@ -1294,6 +1296,7 @@ static void draw_page_body(const struct fm1_ble_status *ble)
             text(8, 8, visible == PROJECT ? "SAVE PROJECT" : "LOAD PROJECT", 2, ACCENT, BACK);
     }
     if (visible == STARTUP) { boot_draw(); return; }
+    if (visible == AI) { if (!paint_rendering) leds(&frame_views[track], DRUM); ai_draw(); return; }
     if (visible == FILES) { if (!paint_rendering) leds(&frame_views[track], visible); dp_menu_draw(); return; }
     const struct groove_view *views = frame_views, *v = &views[track];
     if (!paint_rendering) leds(v, visible);
@@ -1498,7 +1501,7 @@ static void draw_page_body(const struct fm1_ble_status *ble)
 static void draw_page(const struct fm1_ble_status *ble)
 {
     draw_page_body(ble);
-    if (boot_active || (paint_rendering && paint_top >= 30)) return;
+    if (boot_active || ai_on || (paint_rendering && paint_top >= 30)) return;
     uint32_t since = 0;
     unsigned active = 1;
     if (glo_down && !glo_used) since = glo_ms;
@@ -1848,6 +1851,7 @@ static int apply_controls(const struct fm1_controls *controls, uint32_t now,
         page = DRUM;
     /* Drum Peter: EDIT on a saved project in the load list asks to delete it. */
     if (dp_browser_gesture(controls, pressed, key_down & ~blocked_keys)) goto controls_done;
+    if (ai_controls(controls, &pressed, now)) goto controls_done;
     if ((controls->buttons & (BUTTON(HOME) | BUTTON(SAVE))) == (BUTTON(HOME) | BUTTON(SAVE)) &&
         (pressed & (BUTTON(HOME) | BUTTON(SAVE)))) {
         int r = groove_edit_undo();

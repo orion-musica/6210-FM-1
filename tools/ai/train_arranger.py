@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception
+"""PETER ARR-1: a tiny arrangement model for Drum Peter.
+
+It learns, from synthetic techno/house arrangements, which section comes next
+and how long it lasts. Inputs: the current section, its length, bars since the
+last drop and breakdown, the number of drops so far and the song position.
+Writes app/ai_weights.h (int8 weights, int32 biases). Python 3 + numpy, ~10 s.
+"""
+import numpy as np, pathlib, sys
+
+S = ["GROOVE", "BUILD-UP", "DROP", "PEAK", "CLIMAX", "BREAK", "BREAKDOWN"]
+G, B, D, P, C, K, N = range(7)
+LENS = [2, 4, 8, 16]
+rng = np.random.default_rng(6210)
+
+def pick(options):
+    w = np.array([o[1] for o in options], float); w /= w.sum()
+    return options[rng.choice(len(options), p=w)][0]
+
+def length_for(sec):
+    table = {G: [(8, 5), (16, 3), (4, 1)], B: [(4, 5), (8, 4), (2, 1)], D: [(8, 5), (16, 4)],
+             P: [(8, 5), (16, 3)], C: [(4, 4), (8, 3)], K: [(2, 6), (4, 3)], N: [(8, 5), (16, 3)]}
+    return pick(table[sec])
+
+def song(bars=320):
+    """One arrangement from a weighted grammar of common club structures."""
+    out, sec, L, pos = [], G, 8, 0
+    since_drop, since_bd, drops = 0, 0, 0
+    while pos < bars:
+        out.append((sec, L, since_drop, since_bd, drops, pos))
+        pos += L; since_drop += L; since_bd += L
+        if sec == D: since_drop, drops = 0, drops + 1
+        if sec == N: since_bd = 0
+        if sec == G:
+            nxt = pick([(B, 4), (K, 3 if since_drop > 8 else 1), (P, 2 if drops else 0.3),
+                        (N, 3 if since_bd > 48 else 0.3), (G, 1)])
+        elif sec == B:
+            nxt = pick([(D, 8), (C, 3 if drops >= 2 else 0.2)])
+        elif sec == D:
+            nxt = pick([(G, 4), (P, 4), (K, 1)])
+        elif sec == P:
+            nxt = pick([(K, 3), (B, 2), (C, 2 if drops >= 2 else 0.3), (N, 2 if since_bd > 32 else 0.2)])
+        elif sec == C:
+            nxt = pick([(N, 5), (K, 3)])
+        elif sec == K:
+            nxt = pick([(D, 5), (G, 3), (P, 1)])
+        else:  # breakdown
+            nxt = pick([(B, 9), (D, 1)])
+        sec, L = nxt, length_for(nxt)
+    return out
+
+def features(sec, L, since_drop, since_bd, drops, pos):
+    x = np.zeros(15)
+    x[sec] = 1; x[7 + LENS.index(L)] = 1
+    x[11] = min(since_drop, 64) / 64; x[12] = min(since_bd, 128) / 128
+    x[13] = min(drops, 4) / 4; x[14] = min(pos, 256) / 256
+    return x
+
+X, Y1, Y2 = [], [], []
+for _ in range(4000):
+    s = song()
+    for a, b in zip(s, s[1:]):
+        X.append(features(*a)); Y1.append(b[0]); Y2.append(LENS.index(b[1]))
+X, Y1, Y2 = np.array(X), np.array(Y1), np.array(Y2)
+H = 24
+W1 = rng.normal(0, 0.3, (15, H)); b1 = np.zeros(H)
+W2 = rng.normal(0, 0.3, (H, 11)); b2 = np.zeros(11)
+def forward(x):
+    h = np.maximum(x @ W1 + b1, 0); return h, h @ W2 + b2
+def soft(z):
+    z = z - z.max(1, keepdims=True); e = np.exp(z); return e / e.sum(1, keepdims=True)
+lr, n = 0.05, len(X)
+for epoch in range(60):
+    idx = rng.permutation(n)
+    for i in range(0, n, 256):
+        j = idx[i:i + 256]; x = X[j]
+        h, z = forward(x)
+        p1, p2 = soft(z[:, :7]), soft(z[:, 7:])
+        p1[np.arange(len(j)), Y1[j]] -= 1; p2[np.arange(len(j)), Y2[j]] -= 1
+        g = np.concatenate([p1, p2], 1) / len(j)
+        gh = (g @ W2.T) * (h > 0)
+        W2 -= lr * h.T @ g; b2 -= lr * g.sum(0)
+        W1 -= lr * x.T @ gh; b1 -= lr * gh.sum(0)
+h, z = forward(X)
+acc1 = (z[:, :7].argmax(1) == Y1).mean(); acc2 = (z[:, 7:].argmax(1) == Y2).mean()
+
+# int8 quantization: x is 0..127 (Q7), weights int8 with one scale per layer.
+s1 = 127 / np.abs(W1).max(); s2 = 127 / np.abs(W2).max()
+q1 = np.round(W1 * s1).astype(int); q2 = np.round(W2 * s2).astype(int)
+qb1 = np.round(b1 * s1 * 127).astype(int)
+# Hidden values are kept as int32 in units of 1/(s1*127) and shifted down to Q7.
+hq_scale = 127 * s1           # units per 1.0 of the hidden activation
+shift = int(np.floor(np.log2(hq_scale / 127)))  # bring hidden back near Q7
+h_unit = hq_scale / (1 << shift)
+qb2 = np.round(b2 * s2 * h_unit).astype(int)
+# Check the quantized network agrees with the float one.
+def qforward(x):
+    xi = np.round(x * 127).astype(int)
+    hh = np.maximum(xi @ q1 + qb1, 0) >> shift
+    hh = np.minimum(hh, 32767)
+    return hh @ q2 + qb2
+zq = np.array([qforward(x) for x in X[:4000]])
+agree = (zq[:, :7].argmax(1) == z[:4000, :7].argmax(1)).mean()
+params = W1.size + b1.size + W2.size + b2.size
+size = W1.size + W2.size + 4 * (b1.size + b2.size)
+logit_unit = s2 * h_unit  # int logit units per 1.0 natural-log unit
+print(f"next-section accuracy {acc1:.3f}, length accuracy {acc2:.3f}, int8 agreement {agree:.3f}")
+print(f"{params} parameters, {size} bytes, logit unit {logit_unit:.1f}")
+
+out = pathlib.Path(__file__).resolve().parents[2] / "app" / "ai_weights.h"
+def arr(a):
+    return ",".join(str(int(v)) for v in a.flatten())
+out.write_text(f"""/* SPDX-License-Identifier: GPL-3.0-only WITH GPL-3.0-linking-exception */
+/* PETER ARR-1 weights, generated by tools/ai/train_arranger.py. Do not edit.
+ * {params} parameters, {size} bytes. Next section {acc1:.3f}, length {acc2:.3f}. */
+enum {{ AI_IN = 15, AI_HID = {H}, AI_OUT = 11, AI_SHIFT = {shift}, AI_LOGIT_UNIT = {int(round(logit_unit))},
+       AI_PARAMS = {params}, AI_BYTES = {size} }};
+static const int8_t ai_w1[AI_IN * AI_HID] = {{{arr(q1)}}};
+static const int32_t ai_b1[AI_HID] = {{{arr(qb1)}}};
+static const int8_t ai_w2[AI_HID * AI_OUT] = {{{arr(q2)}}};
+static const int32_t ai_b2[AI_OUT] = {{{arr(qb2)}}};
+""")
+print("wrote", out)

@@ -1,0 +1,24 @@
+# The hidden arranger: OCT- and OCT+ held together switch it on and off.
+boot
+pattern
+shot before
+button 0 1
+button 1 1
+wait 1000
+button 0 0
+button 1 0
+wait 200
+shot on
+record arranger 120000
+pattern
+shot later
+button 0 1
+button 1 1
+wait 1000
+button 0 0
+button 1 0
+wait 3000
+tap 12
+wait 300
+pattern
+shot off

@@ -19,6 +19,8 @@
  *   expect-led N 0|1     fail unless LED N is in that state
  *   tracks               print type, mute, solo and step count of each track
  *   pixels MAX           print LCD pixels sent since the last count; fail above MAX
+ *   record NAME MS       run MS milliseconds and write the audio to NAME.wav
+ *   pattern              print a checksum of the drum steps of tracks 1-4
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,7 @@ const uint16_t *sim_pixels(void);
 const uint8_t *sim_state(void);
 int sim_select(unsigned track, unsigned source);
 unsigned groove_track_role(unsigned track);
+uint64_t groove_drum_steps(unsigned track, unsigned drum);
 
 static unsigned elapsed;
 extern unsigned long sim_pixels_sent;
@@ -40,6 +43,29 @@ static void run(unsigned ms)
     /* One render block is 128 frames at 44.1 kHz, about 2.9 ms. */
     unsigned blocks = (ms * 441U + 1279U) / 1280U;
     for (unsigned i = 0; i < blocks; ++i) sim_render();
+    elapsed += ms;
+}
+static void record(const char *name, unsigned ms)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s.wav", name);
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror(path); exit(2); }
+    unsigned blocks = (ms * 441U + 1279U) / 1280U, frames = blocks * 128U, bytes = frames * 4U;
+    uint8_t h[44] = {'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,2,0,
+                     0x44,0xac,0,0,0x10,0xb1,2,0,4,0,16,0,'d','a','t','a'};
+    uint32_t riff = 36U + bytes;
+    memcpy(h + 4, &riff, 4); memcpy(h + 40, &bytes, 4);
+    fwrite(h, 1, 44, f);
+    for (unsigned i = 0; i < blocks; ++i) {
+        const float *out = sim_render();
+        for (unsigned j = 0; j < 256U; ++j) {
+            float x = out[j] * 32767.0f;
+            int16_t s = (int16_t)(x > 32767.0f ? 32767 : x < -32768.0f ? -32768 : (int)x);
+            fwrite(&s, 2, 1, f);
+        }
+    }
+    fclose(f);
     elapsed += ms;
 }
 static void save(const char *name)
@@ -85,6 +111,7 @@ int main(void)
             if (sim_select((unsigned)a, (unsigned)b)) { fprintf(stderr, "line %u: source failed\n", number); ++failures; }
             run(100);
         } else if (!strcmp(word, "shot") && sscanf(line, "%*s %199s", name) == 1) save(name);
+        else if (!strcmp(word, "record") && sscanf(line, "%*s %199s %d", name, &a) == 2) record(name, (unsigned)a);
         else if (!strcmp(word, "pixels") && sscanf(line, "%*s %d", &a) == 1) {
             printf("pixels: %lu sent\n", sim_pixels_sent);
             if (sim_pixels_sent > (unsigned long)a) { printf("line %u: more than %d pixels\n", number, a); ++failures; }
@@ -95,6 +122,11 @@ int main(void)
                 fprintf(stderr, "line %u: LED %d is %d, expected %d\n", number, a, state[168 + a] != 0, b);
                 ++failures;
             }
+        } else if (!strcmp(word, "pattern")) {
+            uint64_t h = 1469598103934665603ULL;
+            for (unsigned t = 0; t < 4; ++t)
+                for (unsigned d = 0; d < 11; ++d) h = (h ^ groove_drum_steps(t, d)) * 1099511628211ULL;
+            printf("pattern %016llx\n", (unsigned long long)h);
         } else if (!strcmp(word, "tracks")) {
             const uint8_t *state = sim_state();
             for (unsigned t = 0; t < 8; ++t) {
