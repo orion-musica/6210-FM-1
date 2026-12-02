@@ -465,7 +465,7 @@ static void dp_cell_mark(unsigned i, unsigned y, unsigned h)
 {
     if (i >= 16U) return;
     paint_mark(36 + i * 12 + (i / 4) * 2, y, 10, h);
-    for (unsigned b = y / PAINT_ROWS; b <= (y + h - 1) / PAINT_ROWS; ++b) paint_atomic |= 1U << b;
+    for (unsigned b = y / PAINT_BAND; b <= (y + h - 1) / PAINT_BAND; ++b) paint_atomic |= 1U << b;
 }
 /* One row per drum, or a single NOTE row for a melodic track. A step change
  * repaints only the old and new playhead cells, not whole rows. */

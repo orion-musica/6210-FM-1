@@ -31,9 +31,12 @@ static const uint8_t font[36][5] = {
 /* Compose the final pixels before touching the LCD. Sixteen rows cost 7,680
  * bytes; unchanged bands and unchanged horizontal margins are not transferred.
  * A page change never exposes the temporary background clear on the panel. */
-enum { PAINT_ROWS = 16, PAINT_BANDS = FM1_SCREEN_HEIGHT / PAINT_ROWS };
-_Static_assert(FM1_SCREEN_WIDTH * PAINT_ROWS <= FM1_SCREEN_DMA_PIXELS, "LCD band capacity");
-static uint16_t paint_pixels[FM1_SCREEN_WIDTH * PAINT_ROWS];
+enum { PAINT_BAND = 16, PAINT_BANDS = FM1_SCREEN_HEIGHT / PAINT_BAND };
+_Static_assert(FM1_SCREEN_WIDTH * PAINT_BAND <= FM1_SCREEN_DMA_PIXELS, "LCD band capacity");
+/* Rows in the rectangle being composed: one band, or a narrow column of several. */
+static unsigned paint_rows = PAINT_BAND;
+#define PAINT_ROWS paint_rows
+static uint16_t paint_pixels[FM1_SCREEN_DMA_PIXELS];
 static uint8_t paint_left[PAINT_BANDS], paint_right[PAINT_BANDS];
 static unsigned paint_rendering, paint_top, paint_next, paint_x, paint_end;
 static uint32_t paint_priority;
@@ -45,7 +48,7 @@ static struct fm1_bluetooth_status frame_radio;
 static unsigned frame_radio_flags, frame_radio_role;
 static void paint_mark(unsigned x, unsigned y, unsigned w, unsigned h)
 {
-    for (unsigned b = y / PAINT_ROWS; b <= (y + h - 1) / PAINT_ROWS; ++b) {
+    for (unsigned b = y / PAINT_BAND; b <= (y + h - 1) / PAINT_BAND; ++b) {
         paint_priority |= 1U << b;
         if (x < paint_left[b]) paint_left[b] = (uint8_t)x;
         if (x + w > paint_right[b]) paint_right[b] = (uint8_t)(x + w);
@@ -1571,25 +1574,49 @@ static void draw(const struct fm1_ble_status *ble)
     cache = &saved_cache;
     draw_page(&frame_ble);
 }
+/* The DRUM playhead: its damaged bands are composed as one narrow rectangle and
+ * sent in a single DMA transfer, so the column moves in one piece without the
+ * control task ever waiting for the LCD. 1 sent, 0 too wide (send bands), -1 error. */
+static int paint_column(void)
+{
+    unsigned lo = PAINT_BANDS, hi = 0, left = FM1_SCREEN_WIDTH, right = 0;
+    for (unsigned b = 0; b < PAINT_BANDS; ++b)
+        if ((paint_atomic >> b) & 1U) {
+            if (b < lo) lo = b;
+            hi = b;
+            if (paint_left[b] < left) left = paint_left[b];
+            if (paint_right[b] > right) right = paint_right[b];
+        }
+    paint_atomic = 0;
+    if (lo > hi || left >= right) return 0;
+    unsigned rows = (hi - lo + 1U) * PAINT_BAND, width = right - left;
+    if (width * rows > FM1_SCREEN_DMA_PIXELS) return 0;
+    paint_top = lo * PAINT_BAND; paint_rows = rows; paint_x = left; paint_end = right;
+    memset(cache, 0xff, sizeof *cache);
+    draw_page(&frame_ble);
+    int r = fm1_screen_submit(left, paint_top, width, rows, paint_pixels, width * rows);
+    paint_rows = PAINT_BAND;
+    if (r) { saved_cache.shown_page = ~0U; return -1; }
+    for (unsigned b = lo; b <= hi; ++b)
+        if (paint_left[b] >= left && paint_right[b] <= right) {
+            paint_left[b] = FM1_SCREEN_WIDTH; paint_right[b] = 0;
+            paint_priority &= ~(1U << b);
+        }
+    return 1;
+}
 static void paint_flush(void)
 {
     uint32_t started = fm1_millis();
     paint_rendering = 1;
     cache = &band_cache;
-    for (unsigned visited = 0, spins = 0; visited < PAINT_BANDS; ++visited) {
+    for (unsigned visited = 0; visited < PAINT_BANDS; ++visited) {
         int pending = fm1_screen_pending();
         if (pending) {
-            if (pending < 0) { saved_cache.shown_page = ~0U; paint_atomic = 0; break; }
-            /* A playhead column is small: wait for the DMA rather than show half of it. */
-            if (paint_atomic && fm1_millis() - started < 8U && ++spins < 400000U) { --visited; continue; }
+            if (pending < 0) { saved_cache.shown_page = ~0U; paint_atomic = 0; }
             break;
         }
+        if (paint_atomic && paint_column()) break; /* the DMA now holds paint_pixels */
         unsigned band = paint_next;
-        if (paint_atomic)
-            for (unsigned i = 0; i < PAINT_BANDS; ++i) {
-                unsigned candidate = (paint_next + i) % PAINT_BANDS;
-                if (paint_atomic & (1U << candidate)) { band = candidate; goto chosen; }
-            }
         /* Fresh knob/key feedback goes ahead of the rest of a page repaint.
          * Rotate within that set so continuous motion cannot starve its text. */
         if (paint_priority)
@@ -1597,11 +1624,10 @@ static void paint_flush(void)
                 unsigned candidate = (paint_next + i) % PAINT_BANDS;
                 if (paint_priority & (1U << candidate)) { band = candidate; break; }
             }
-    chosen:
         paint_next = (band + 1U) % PAINT_BANDS;
         unsigned left = paint_left[band], width = paint_right[band] - left;
-        if (left >= paint_right[band]) { paint_atomic &= ~(1U << band); continue; }
-        paint_top = band * PAINT_ROWS;
+        if (left >= paint_right[band]) continue;
+        paint_top = band * PAINT_BAND;
         paint_x = left;
         paint_end = left + width;
         memset(cache, 0xff, sizeof *cache);
@@ -1610,16 +1636,14 @@ static void paint_flush(void)
         if (fm1_screen_submit(left, paint_top, width, PAINT_ROWS,
                             paint_pixels, width * PAINT_ROWS)) {
             saved_cache.shown_page = ~0U; /* Retry the whole page after a transport error. */
-            paint_atomic = 0;
             break;
         }
         paint_left[band] = FM1_SCREEN_WIDTH;
         paint_right[band] = 0;
         paint_priority &= ~(1U << band);
-        paint_atomic &= ~(1U << band);
         /* The DMA borrows paint_pixels. The next iteration/poll must observe
          * completion before composing another band into that same buffer. */
-        if (fm1_millis() - started >= (paint_atomic ? 8U : 4U)) break;
+        if (fm1_millis() - started >= 4U) break;
     }
     paint_rendering = 0;
     cache = &saved_cache;
